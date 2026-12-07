@@ -61,6 +61,10 @@ def decode(query, policy):
         _fail()
     if len(query) > MAX_KEYS:
         _fail()
+
+    def rejected(reason):
+        return {"stage": "decode", "decision": "rejected", "reason": reason}
+
     body = {}
     for key, value in query.items():
         if not isinstance(key, str) or not key:
@@ -68,14 +72,17 @@ def decode(query, policy):
         if key in META:
             continue
         if key.startswith("$"):
-            continue
-        if key not in fields and "." not in key:
-            continue
+            return rejected("dollar_key")
+        if "." in key:
+            return rejected("dotted_key")
+        if key not in fields:
+            return rejected("unknown_field")
         body[key] = value
     return {
         "state": "decoded",
         "stage": "decode",
         "stages": [STAGES[0]],
+        "decision": "accepted",
         "body": body,
         "meta": {key: query[key] for key in META if key in query},
         "projection": [],
@@ -97,9 +104,12 @@ def shape(state, policy):
             if not value:
                 return dict(state, stage="shape", stages=list(STAGES[:2]), decision="rejected",
                             reason="empty_operator")
+            if len(value) != 1:
+                return dict(state, stage="shape", stages=list(STAGES[:2]), decision="rejected",
+                            reason="operator_arity")
             op = next(iter(value))
             operand = value[op]
-            if not op.startswith("$"):
+            if not isinstance(op, str) or op not in operators:
                 return dict(state, stage="shape", stages=list(STAGES[:2]), decision="rejected",
                             reason="unknown_operator")
             normalised[field] = {op: operand}
@@ -119,6 +129,15 @@ def filter_values(state, policy):
         return dict(state, stage="filter", stages=list(STAGES[:3]), decision="rejected",
                     reason=reason)
 
+    def matches(kind, operand):
+        if kind == "int":
+            return isinstance(operand, int) and not isinstance(operand, bool)
+        return (
+            isinstance(operand, str)
+            and len(operand) <= MAX_TEXT
+            and CONTROL.search(operand) is None
+        )
+
     for field, value in state["body"].items():
         kind = fields[field]
         if isinstance(value, dict):
@@ -128,24 +147,14 @@ def filter_values(state, policy):
             op = None
             operand = value
         if op == "$in":
-            if not isinstance(operand, list):
-                return rejected("type_mismatch")
+            if not isinstance(operand, list) or not 1 <= len(operand) <= MAX_IN:
+                return rejected("bad_in")
             for item in operand:
-                if kind == "int" and isinstance(item, bool):
-                    return rejected("type_mismatch")
-                if kind == "int" and not isinstance(item, int):
-                    return rejected("type_mismatch")
-                if kind == "str" and not isinstance(item, str):
-                    return rejected("type_mismatch")
-                if kind == "str" and (len(item) > MAX_TEXT or CONTROL.search(item) is not None):
+                if not matches(kind, item):
                     return rejected("type_mismatch")
             continue
-        if kind == "int":
-            if isinstance(operand, str):
-                return rejected("type_mismatch")
-        else:
-            if len(str(operand)) > MAX_TEXT or CONTROL.search(str(operand)) is not None:
-                return rejected("type_mismatch")
+        if not matches(kind, operand):
+            return rejected("type_mismatch")
     return dict(state, stage="filter", stages=list(STAGES[:3]), decision="accepted")
 
 
@@ -160,7 +169,7 @@ def projection(state, policy):
         _fail()
     requested = meta.get("projection")
     if requested is None or requested == []:
-        names = list(allowed)
+        names = list(default)
     else:
         if not isinstance(requested, list) or not 1 <= len(requested) <= MAX_PROJECTION:
             _fail()
@@ -169,10 +178,13 @@ def projection(state, policy):
             if not isinstance(item, str):
                 _fail()
             names.append(item)
-    for name in names:
-        if name not in allowed:
-            return dict(state, stage="projection", stages=list(STAGES[:4]), decision="rejected",
-                        reason="unknown_projection")
+        for name in names:
+            if name.startswith("_"):
+                return dict(state, stage="projection", stages=list(STAGES[:4]),
+                            decision="rejected", reason="underscore_projection")
+            if name not in allowed:
+                return dict(state, stage="projection", stages=list(STAGES[:4]),
+                            decision="rejected", reason="unknown_projection")
     return dict(state, stage="projection", stages=list(STAGES[:4]), decision="accepted",
                 projection=names)
 
@@ -192,14 +204,15 @@ def run(state, policy):
             if field not in policy["fields"]:
                 return dict(state, stage="run", stages=list(STAGES[:4]), decision="rejected",
                             reason="unknown_sort")
-            if not isinstance(direction, int) or isinstance(direction, bool):
+            if (not isinstance(direction, int) or isinstance(direction, bool)
+                    or direction not in DIRECTIONS):
                 return dict(state, stage="run", stages=list(STAGES[:4]), decision="rejected",
                             reason="unknown_direction")
             pairs.append([field, direction])
     limit = meta.get("limit")
     if limit is None:
         limit = max_limit
-    if not isinstance(limit, int) or isinstance(limit, bool) or not 0 < limit < max_limit:
+    if not isinstance(limit, int) or isinstance(limit, bool) or not 0 < limit <= max_limit:
         return dict(state, stage="run", stages=list(STAGES[:4]), decision="rejected",
                     reason="bad_limit")
     return dict(state, stage="run", stages=list(STAGES[:4]), decision="accepted",
@@ -237,6 +250,8 @@ def run_query(bundle):
         state = decode(bundle["query"], policy)
     except (ValueError, TypeError, KeyError, AttributeError):
         return _rejected("decode", "malformed_query")
+    if state.get("decision") != "accepted":
+        return _rejected("decode", state["reason"])
     for stage, handler in (
         ("shape", shape),
         ("filter", filter_values),
